@@ -1,28 +1,15 @@
-# Minimum distance (in meters) to keep from the leader.
-follow_distance_meters = 3.5
-
-# Outer distance (in meters) where Client 2 runs at 100% stick speed.
-full_speed_meters = 10.0
-
-# Calibration: how many minimap pixels equal 1 meter at your current zoom level.
+leader_name = "嘟嘟車"
+target_window_title = "[#] Path of Exile 2 [#]"
+auto_focus = true
+mirror_p2 = true
+follow_distance_meters = 8.0
+full_speed_meters = 18.0
+catchup_roll_meters = 20.0
+yield_distance_meters = 3.5
 pixels_per_meter = 6.5
-
-# Size of the center capture box in pixels.
-crop_size = 350
-
-# Party marker RGB color filter (edit live while running!)
-marker_r_min = 0
-marker_r_max = 90
-marker_g_min = 150
-marker_g_max = 255
-marker_b_min = 210
-marker_b_max = 255
-
-# Minimum matching pixels required to count as the party marker
-min_marker_pixels = 4
-
-# Path to Client 1's Client.txt log file for automatic portal/zone transitions
+crop_size = 420
+font_size_px = 16
+similarity_threshold = 0.42
+name_y_offset_px = 14.0
 client_txt_path = 'F:\Steam\steamapps\common\Path of Exile 2\logs\Client.txt'
-
-# Delay (ms) after Client 1 enters a new zone before Client 2 presses Cross (X)
 portal_interact_delay_ms = 600
