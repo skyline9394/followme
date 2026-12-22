@@ -75,7 +75,7 @@ struct NameTemplate {
     key: (String, i32),
     width: usize,
     height: usize,
-    pixels: Vec<f32>, // normalized zero-mean unit-norm patch
+    pixels: Vec<f32>,
 }
 
 impl NameTemplate {
@@ -92,7 +92,7 @@ impl NameTemplate {
         let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = w as i32;
-        bmi.bmiHeader.biHeight = -(h as i32); // top-down DIB
+        bmi.bmiHeader.biHeight = -(h as i32);
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
@@ -152,7 +152,6 @@ impl NameTemplate {
         let raw_slice =
             unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, w * h * 4) };
 
-        // Tight-crop bounding box around rendered white glyphs
         let mut min_x = w;
         let mut max_x = 0usize;
         let mut min_y = h;
@@ -162,7 +161,9 @@ impl NameTemplate {
         for y in 0..h {
             for x in 0..w {
                 let idx = (y * w + x) * 4;
-                let lum = raw_slice[idx] as u32 + raw_slice[idx + 1] as u32 + raw_slice[idx + 2] as u32;
+                let lum = raw_slice[idx] as u32
+                    + raw_slice[idx + 1] as u32
+                    + raw_slice[idx + 2] as u32;
                 if lum > 60 {
                     any = true;
                     min_x = min_x.min(x);
@@ -223,7 +224,6 @@ impl NameTemplate {
     }
 }
 
-/// Normalized cross-correlation matching against the blue-channel-weighted minimap text.
 fn find_name_in_crop(
     img: &image::RgbaImage,
     tpl: &NameTemplate,
@@ -235,8 +235,6 @@ fn find_name_in_crop(
         return (0.0, None);
     }
 
-    // Party overhead name text on the PoE2 map is light-blue/white, so blue channel
-    // gives strong contrast against dark dungeon floors.
     let mut gray = vec![0.0f32; iw * ih];
     for (x, y, px) in img.enumerate_pixels() {
         let [r, g, b, _] = px.0;
@@ -361,6 +359,7 @@ fn spawn_log_watcher(
 }
 
 fn spawn_worker(
+    config_path: String,
     shared_cfg: Arc<Mutex<Config>>,
     shared_status: Arc<Mutex<LiveStatus>>,
     zone_changed: Arc<AtomicBool>,
@@ -409,17 +408,20 @@ fn spawn_worker(
 
         while running.load(Ordering::Relaxed) {
             let frame_start = Instant::now();
-            let cfg = shared_cfg.lock().unwrap().clone();
 
-            // Check F5 global hotkey
+            // Check F5 global hotkey: Pause / Resume AND reload config.toml from disk
             let f5_down = unsafe { (GetAsyncKeyState(VK_F5 as i32) as u16 & 0x8000) != 0 };
             if f5_down && !f5_was_down {
+                let reloaded = load_or_create_config(&config_path);
+                *shared_cfg.lock().unwrap() = reloaded;
+                cached_template = None; // force re-render of leader name template
+
                 let mut st = shared_status.lock().unwrap();
                 st.paused = !st.paused;
                 st.last_event = if st.paused {
-                    "Paused via F5".to_string()
+                    "Paused & reloaded config.toml (F5)".to_string()
                 } else {
-                    "Resumed via F5".to_string()
+                    "Resumed & reloaded config.toml (F5)".to_string()
                 };
                 if st.paused {
                     gamepad.thumb_lx = 0;
@@ -429,6 +431,7 @@ fn spawn_worker(
             }
             f5_was_down = f5_down;
 
+            let cfg = shared_cfg.lock().unwrap().clone();
             let is_paused = shared_status.lock().unwrap().paused;
             if is_paused {
                 gamepad.thumb_lx = 0;
@@ -480,7 +483,6 @@ fn spawn_worker(
                 let (s, pos) = find_name_in_crop(&cropped, tpl, cfg.similarity_threshold);
                 score = s;
                 if let Some((nx, ny)) = pos {
-                    // Add vertical offset so target aims at the X marker just below the name
                     found_point = Some((nx, ny + cfg.name_y_offset_px));
                 }
             }
@@ -531,7 +533,6 @@ struct FollowerApp {
 
 impl FollowerApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Load Windows CJK system font so Chinese/Japanese/Korean leader names render in UI
         let mut fonts = egui::FontDefinitions::default();
         if let Ok(font_bytes) = fs::read(r"C:\Windows\Fonts\msyh.ttc") {
             fonts.font_data.insert(
@@ -559,6 +560,7 @@ impl FollowerApp {
             Arc::clone(&shared_status),
         );
         spawn_worker(
+            config_path.clone(),
             Arc::clone(&shared_cfg),
             Arc::clone(&shared_status),
             Arc::clone(&zone_changed),
@@ -598,18 +600,30 @@ impl eframe::App for FollowerApp {
 
             ui.horizontal(|ui| {
                 let btn_label = if paused {
-                    "▶ Resume Follow (F5)"
+                    "▶ Resume & Reload Config (F5)"
                 } else {
-                    "⏸ Pause Follow (F5)"
+                    "⏸ Pause & Reload Config (F5)"
                 };
                 if ui.button(btn_label).clicked() {
+                    let reloaded = load_or_create_config(&self.config_path);
+                    *self.shared_cfg.lock().unwrap() = reloaded.clone();
+                    cfg = reloaded;
+
                     let mut st = self.shared_status.lock().unwrap();
                     st.paused = !st.paused;
                     st.last_event = if st.paused {
-                        "Paused from UI".to_string()
+                        "Paused & reloaded config.toml".to_string()
                     } else {
-                        "Resumed from UI".to_string()
+                        "Resumed & reloaded config.toml".to_string()
                     };
+                }
+
+                if ui.button("↻ Reload config.toml").clicked() {
+                    let reloaded = load_or_create_config(&self.config_path);
+                    *self.shared_cfg.lock().unwrap() = reloaded.clone();
+                    cfg = reloaded;
+                    self.shared_status.lock().unwrap().last_event =
+                        "Reloaded config.toml from disk".to_string();
                 }
 
                 let status_text = if paused { "PAUSED" } else { "ACTIVE" };
@@ -623,77 +637,124 @@ impl eframe::App for FollowerApp {
 
             ui.add_space(8.0);
 
-            egui::Grid::new("settings_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Leader Name:");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cfg.leader_name)
-                                .desired_width(220.0)
-                                .hint_text("Type exact party name..."),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Leader Name:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cfg.leader_name)
+                                    .desired_width(240.0)
+                                    .hint_text("Type exact party name..."),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label("Stop Distance (meters):");
-                    if ui
-                        .add(egui::Slider::new(&mut cfg.follow_distance_meters, 1.0..=12.0).suffix(" m"))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+                        ui.label("Stop Distance (meters):");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.follow_distance_meters, 1.0..=12.0)
+                                    .suffix(" m"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label("Full Speed Distance:");
-                    if ui
-                        .add(egui::Slider::new(&mut cfg.full_speed_meters, 3.0..=20.0).suffix(" m"))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+                        ui.label("Full Speed Distance:");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.full_speed_meters, 3.0..=20.0)
+                                    .suffix(" m"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label("Match Confidence:");
-                    if ui
-                        .add(egui::Slider::new(&mut cfg.similarity_threshold, 0.25..=0.80))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+                        ui.label("Pixels per Meter:");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.pixels_per_meter, 2.0..=15.0)
+                                    .suffix(" px/m"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label("Name Font Size (px):");
-                    if ui
-                        .add(egui::Slider::new(&mut cfg.font_size_px, 10..=22).suffix(" px"))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+                        ui.label("Scan Box Size (px):");
+                        if ui
+                            .add(egui::Slider::new(&mut cfg.crop_size, 180..=600).suffix(" px"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label("Scan Box Size (px):");
-                    if ui
-                        .add(egui::Slider::new(&mut cfg.crop_size, 200..=550).suffix(" px"))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+                        ui.label("Name Font Size (px):");
+                        if ui
+                            .add(egui::Slider::new(&mut cfg.font_size_px, 10..=24).suffix(" px"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
 
-                    ui.label("Client.txt Path:");
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut cfg.client_txt_path).desired_width(260.0))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-                });
+                        ui.label("Match Confidence:");
+                        if ui
+                            .add(egui::Slider::new(&mut cfg.similarity_threshold, 0.25..=0.80))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Name Y Offset (px):");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.name_y_offset_px, 0.0..=35.0)
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Portal Delay (ms):");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.portal_interact_delay_ms, 100..=3000)
+                                    .suffix(" ms"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Client.txt Path:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cfg.client_txt_path)
+                                    .desired_width(270.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+            });
 
             if changed {
                 *self.shared_cfg.lock().unwrap() = cfg.clone();
@@ -719,7 +780,7 @@ impl eframe::App for FollowerApp {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([450.0, 390.0])
+            .with_inner_size([480.0, 490.0])
             .with_resizable(true),
         ..Default::default()
     };
