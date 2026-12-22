@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use vigem_client::{Client, DS4Buttons, DS4Report, DualShock4Wired, TargetId};
+use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F5};
 use xcap::Monitor;
 
@@ -111,10 +111,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut cfg = load_or_create_config(config_path);
 
     let client = Client::connect()?;
-    let mut pad = DualShock4Wired::new(client, TargetId::DUALSHOCK4_WIRED);
+    let mut pad = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
     pad.plugin()?;
     pad.wait_ready()?;
-    println!("Virtual PS4/PS5 controller connected!");
+    println!("Virtual controller connected (works natively with PoE2 controller mode)!");
 
     let monitors = Monitor::all()?;
     let target_monitor = monitors
@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut is_paused = false;
     let mut f5_was_down = false;
-    let mut report = DS4Report::default();
+    let mut gamepad = XGamepad::default();
     let mut last_cfg_check = Instant::now();
 
     println!(
@@ -151,9 +151,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if is_paused { "PAUSED" } else { "ACTIVE" }
             );
             if is_paused {
-                report.thumb_lx = 128;
-                report.thumb_ly = 128;
-                let _ = pad.update(&report);
+                gamepad.thumb_lx = 0;
+                gamepad.thumb_ly = 0;
+                let _ = pad.update(&gamepad);
             }
         }
         f5_was_down = f5_down;
@@ -171,13 +171,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // 3. Handle automatic portal interact if Client 1 changed zones
         if zone_changed.swap(false, Ordering::SeqCst) {
-            report.thumb_lx = 128;
-            report.thumb_ly = 128;
-            let _ = pad.update(&report);
+            gamepad.thumb_lx = 0;
+            gamepad.thumb_ly = 0;
+            let _ = pad.update(&gamepad);
 
             thread::sleep(Duration::from_millis(cfg.portal_interact_delay_ms));
-            tap_interact(&mut pad, &mut report);
-            println!("[Action] Pressed Cross (X) to take portal.");
+            tap_interact(&mut pad, &mut gamepad);
+            println!("[Action] Pressed Interact (A / Cross) to take portal.");
         }
 
         // 4. Minimap screen capture & vector steering
@@ -204,18 +204,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let magnitude = ((dist_px - stop_radius_px) / (full_speed_px - stop_radius_px))
                     .clamp(0.35, 1.0);
 
-                report.thumb_lx = (128.0 + dir_x * magnitude * 127.0).round() as u8;
-                report.thumb_ly = (128.0 + dir_y * magnitude * 127.0).round() as u8;
+                // XInput thumbsticks use i16 (-32768..32767), and Y+ is UP (invert screen dy)
+                gamepad.thumb_lx = (dir_x * magnitude * 32767.0).round() as i16;
+                gamepad.thumb_ly = (-dir_y * magnitude * 32767.0).round() as i16;
             } else {
-                report.thumb_lx = 128;
-                report.thumb_ly = 128;
+                gamepad.thumb_lx = 0;
+                gamepad.thumb_ly = 0;
             }
         } else {
-            report.thumb_lx = 128;
-            report.thumb_ly = 128;
+            gamepad.thumb_lx = 0;
+            gamepad.thumb_ly = 0;
         }
 
-        let _ = pad.update(&report);
+        let _ = pad.update(&gamepad);
 
         let elapsed = frame_start.elapsed();
         if elapsed < Duration::from_millis(33) {
@@ -251,10 +252,10 @@ fn find_party_marker(img: &image::RgbaImage, cfg: &Config) -> Option<(f32, f32)>
     }
 }
 
-fn tap_interact(pad: &mut DualShock4Wired<Client>, report: &mut DS4Report) {
-    report.buttons |= DS4Buttons::CROSS;
-    let _ = pad.update(report);
+fn tap_interact(pad: &mut Xbox360Wired<Client>, gamepad: &mut XGamepad) {
+    gamepad.buttons.raw |= XButtons::A;
+    let _ = pad.update(gamepad);
     thread::sleep(Duration::from_millis(90));
-    report.buttons &= !DS4Buttons::CROSS;
-    let _ = pad.update(report);
+    gamepad.buttons.raw &= !XButtons::A;
+    let _ = pad.update(gamepad);
 }
