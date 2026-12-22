@@ -30,24 +30,31 @@ struct Config {
     min_marker_pixels: u64,
     client_txt_path: String,
     portal_interact_delay_ms: u64,
+    #[serde(default = "default_debug_log")]
+    debug_log: bool,
+}
+
+fn default_debug_log() -> bool {
+    true
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            follow_distance_meters: 3.5,
+            follow_distance_meters: 4.0,
             full_speed_meters: 10.0,
             pixels_per_meter: 6.5,
             crop_size: 350,
             marker_r_min: 0,
-            marker_r_max: 90,
-            marker_g_min: 150,
-            marker_g_max: 255,
-            marker_b_min: 210,
-            marker_b_max: 255,
+            marker_r_max: 65,
+            marker_g_min: 20,
+            marker_g_max: 140,
+            marker_b_min: 135,
+            marker_b_max: 230,
             min_marker_pixels: 4,
             client_txt_path: r"F:\Steam\steamapps\common\Path of Exile 2\logs\Client.txt".to_string(),
             portal_interact_delay_ms: 600,
+            debug_log: true,
         }
     }
 }
@@ -68,7 +75,6 @@ fn load_or_create_config(path: &str) -> Config {
         .unwrap_or_default()
 }
 
-/// Background thread watching Client 1's Client.txt for zone transitions.
 fn spawn_log_watcher(log_path: String, zone_changed_flag: Arc<AtomicBool>) {
     thread::spawn(move || loop {
         let Ok(file) = File::open(&log_path) else {
@@ -78,7 +84,6 @@ fn spawn_log_watcher(log_path: String, zone_changed_flag: Arc<AtomicBool>) {
         };
 
         let mut reader = BufReader::new(file);
-        // Seek to end so old log lines don't trigger on startup
         if reader.seek(SeekFrom::End(0)).is_err() {
             thread::sleep(Duration::from_secs(1));
             continue;
@@ -91,7 +96,6 @@ fn spawn_log_watcher(log_path: String, zone_changed_flag: Arc<AtomicBool>) {
             line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => {
-                    // No new lines yet
                     thread::sleep(Duration::from_millis(100));
                 }
                 Ok(_) => {
@@ -117,6 +121,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Virtual controller connected (works natively with PoE2 controller mode)!");
 
     let monitors = Monitor::all()?;
+    for (i, m) in monitors.iter().enumerate() {
+        println!(
+            "Monitor [{}]: {} ({}x{}) at ({}, {}) primary={}",
+            i,
+            m.name(),
+            m.width(),
+            m.height(),
+            m.x(),
+            m.y(),
+            m.is_primary()
+        );
+    }
+
     let target_monitor = monitors
         .into_iter()
         .find(|m| !m.is_primary())
@@ -125,7 +142,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mon_w = target_monitor.width();
     let mon_h = target_monitor.height();
 
-    // Shared flag set by the Client.txt watcher thread
     let zone_changed = Arc::new(AtomicBool::new(false));
     spawn_log_watcher(cfg.client_txt_path.clone(), Arc::clone(&zone_changed));
 
@@ -133,16 +149,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut f5_was_down = false;
     let mut gamepad = XGamepad::default();
     let mut last_cfg_check = Instant::now();
+    let mut last_debug_print = Instant::now();
 
     println!(
-        "Tracking Monitor 2 ({}x{}) | Press F5 anytime to PAUSE / RESUME following.",
-        mon_w, mon_h
+        "Tracking {} ({}x{}) | Press F5 anytime to PAUSE / RESUME following.",
+        target_monitor.name(),
+        mon_w,
+        mon_h
     );
 
     loop {
         let frame_start = Instant::now();
 
-        // 1. Check global F5 toggle hotkey
         let f5_down = unsafe { (GetAsyncKeyState(VK_F5 as i32) as u16 & 0x8000) != 0 };
         if f5_down && !f5_was_down {
             is_paused = !is_paused;
@@ -158,7 +176,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         f5_was_down = f5_down;
 
-        // 2. Hot-reload config.toml every 1 second
         if last_cfg_check.elapsed() >= Duration::from_secs(1) {
             cfg = load_or_create_config(config_path);
             last_cfg_check = Instant::now();
@@ -169,7 +186,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        // 3. Handle automatic portal interact if Client 1 changed zones
         if zone_changed.swap(false, Ordering::SeqCst) {
             gamepad.thumb_lx = 0;
             gamepad.thumb_ly = 0;
@@ -180,7 +196,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("[Action] Pressed Interact (A / Cross) to take portal.");
         }
 
-        // 4. Minimap screen capture & vector steering
         let crop_size = cfg.crop_size;
         let crop_x = (mon_w.saturating_sub(crop_size)) / 2;
         let crop_y = (mon_h.saturating_sub(crop_size)) / 2;
@@ -193,7 +208,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let cropped =
             image::imageops::crop_imm(&full_img, crop_x, crop_y, crop_size, crop_size).to_image();
 
-        if let Some((target_x, target_y)) = find_party_marker(&cropped, &cfg) {
+        let (matched_pixels, marker_pos) = find_party_marker(&cropped, &cfg, stop_radius_px);
+
+        if let Some((target_x, target_y)) = marker_pos {
             let dx = target_x - center;
             let dy = target_y - center;
             let dist_px = (dx * dx + dy * dy).sqrt();
@@ -204,7 +221,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let magnitude = ((dist_px - stop_radius_px) / (full_speed_px - stop_radius_px))
                     .clamp(0.35, 1.0);
 
-                // XInput thumbsticks use i16 (-32768..32767), and Y+ is UP (invert screen dy)
                 gamepad.thumb_lx = (dir_x * magnitude * 32767.0).round() as i16;
                 gamepad.thumb_ly = (-dir_y * magnitude * 32767.0).round() as i16;
             } else {
@@ -218,6 +234,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let _ = pad.update(&gamepad);
 
+        if cfg.debug_log && last_debug_print.elapsed() >= Duration::from_secs(1) {
+            println!(
+                "[Debug] matched_px={} | marker={:?} | stick=({}, {})",
+                matched_pixels, marker_pos, gamepad.thumb_lx, gamepad.thumb_ly
+            );
+            last_debug_print = Instant::now();
+        }
+
         let elapsed = frame_start.elapsed();
         if elapsed < Duration::from_millis(33) {
             thread::sleep(Duration::from_millis(33) - elapsed);
@@ -225,12 +249,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn find_party_marker(img: &image::RgbaImage, cfg: &Config) -> Option<(f32, f32)> {
+fn find_party_marker(
+    img: &image::RgbaImage,
+    cfg: &Config,
+    inner_ignore_px: f32,
+) -> (u64, Option<(f32, f32)>) {
     let mut sum_x: u64 = 0;
     let mut sum_y: u64 = 0;
     let mut count: u64 = 0;
+    let center = (img.width() as f32) / 2.0;
 
     for (x, y, pixel) in img.enumerate_pixels() {
+        let dx = (x as f32) - center;
+        let dy = (y as f32) - center;
+        if (dx * dx + dy * dy).sqrt() < (inner_ignore_px * 0.65) {
+            continue;
+        }
+
         let [r, g, b, _a] = pixel.0;
         if r >= cfg.marker_r_min
             && r <= cfg.marker_r_max
@@ -246,9 +281,12 @@ fn find_party_marker(img: &image::RgbaImage, cfg: &Config) -> Option<(f32, f32)>
     }
 
     if count >= cfg.min_marker_pixels {
-        Some((sum_x as f32 / count as f32, sum_y as f32 / count as f32))
+        (
+            count,
+            Some((sum_x as f32 / count as f32, sum_y as f32 / count as f32)),
+        )
     } else {
-        None
+        (count, None)
     }
 }
 
