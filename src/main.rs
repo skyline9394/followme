@@ -400,120 +400,156 @@ fn spawn_bg(cfg_arc: Arc<Mutex<Config>>, st_arc: Arc<Mutex<LiveStatus>>, run: Ar
                 }
             }
 
-            let man = read_xinput();
+                        let man = read_xinput();
+            let zero_gp = XGamepad::default();
             match mode {
                 ControlMode::AutoFollow => {
                     let _ = p1.update(&gp);
-                    if let Some(pad2) = p2.as_mut() { let _ = pad2.update(if cfg.mirror_p2 { &gp } else { &XGamepad::default() }); }
+                    if let Some(pad2) = p2.as_mut() {
+                        let out = if cfg.mirror_p2 { &gp } else { &zero_gp };
+                        let _ = pad2.update(out);
+                    }
                 }
                 ControlMode::ManualP1 => {
                     let _ = p1.update(&man);
-                    if let Some(pad2) = p2.as_mut() { let _ = pad2.update(if cfg.mirror_p2 { &gp } else { &XGamepad::default() }); }
+                    if let Some(pad2) = p2.as_mut() {
+                        let out = if cfg.mirror_p2 { &gp } else { &zero_gp };
+                        let _ = pad2.update(out);
+                    }
                     act = "Manual P1".into();
                 }
                 ControlMode::ManualP2 => {
-let _ = p1.update(&gp);
-if let Some(pad2) = p2.as_mut() { let _ = pad2.update(&man); }
-act = "Manual P2".into();
+                    let _ = p1.update(&gp);
+                    if let Some(pad2) = p2.as_mut() {
+                        let _ = pad2.update(&man);
+                    }
+                    act = "Manual P2".into();
+                }
+            }
+            {
+                let mut st = st_arc.lock().unwrap();
+                st.score = score;
+                st.stick = (gp.thumb_lx, gp.thumb_ly);
+                st.action = act;
+            }
+            if let Some(rem) = Duration::from_millis(33).checked_sub(t0.elapsed()) {
+                thread::sleep(rem);
+            }
+        }
+    });
 }
-}
-{
-let mut st = st_arc.lock().unwrap();
-st.score = score; st.stick = (gp.thumb_lx, gp.thumb_ly); st.action = act;
-}
-if let Some(rem) = Duration::from_millis(33).checked_sub(t0.elapsed()) { thread::sleep(rem); }
-}
-});
-}
+
+type SharedCfg = Arc<Mutex<Config>>;
+type SharedStatus = Arc<Mutex<LiveStatus>>;
+type StringList = Vec<String>;
+type SharedFlag = Arc<AtomicBool>;
+
 struct App {
-cfg: Arc<Mutex>,
-st: Arc<Mutex>,
-wins: Vec,
-run: Arc,
+    cfg: SharedCfg,
+    st: SharedStatus,
+    wins: StringList,
+    run: SharedFlag,
 }
+
 impl App {
-fn new(cc: &eframe::CreationContext<'_>) -> Self {
-let mut fonts = egui::FontDefinitions::default();
-if let Ok(b) = fs::read(r"C:\Windows\Fonts\msyh.ttc") {
-fonts.font_data.insert("msyh".into(), egui::FontData::from_owned(b));
-fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "msyh".into());
-cc.egui_ctx.set_fonts(fonts);
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        if let Ok(b) = fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+            fonts.font_data.insert("msyh".into(), egui::FontData::from_owned(b));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "msyh".into());
+            cc.egui_ctx.set_fonts(fonts);
+        }
+        let cfg = Arc::new(Mutex::new(load_cfg("config.toml")));
+        let st = Arc::new(Mutex::new(LiveStatus::default()));
+        let run = Arc::new(AtomicBool::new(true));
+        spawn_bg(Arc::clone(&cfg), Arc::clone(&st), Arc::clone(&run));
+        Self { cfg, st, wins: list_wins(), run }
+    }
 }
-let cfg = Arc::new(Mutex::new(load_cfg("config.toml")));
-let st = Arc::new(Mutex::new(LiveStatus::default()));
-let run = Arc::new(AtomicBool::new(true));
-spawn_bg(Arc::clone(&cfg), Arc::clone(&st), Arc::clone(&run));
-Self { cfg, st, wins: list_wins(), run }
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.run.store(false, Ordering::Relaxed);
+    }
 }
-}
-impl Drop for App { fn drop(&mut self) { self.run.store(false, Ordering::Relaxed); } }
+
 impl eframe::App for App {
-fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-ctx.request_repaint_after(Duration::from_millis(100));
-let mut cfg = self.cfg.lock().unwrap().clone();
-let mut chg = false;
-let st = self.st.lock().unwrap().clone();
-egui::CentralPanel::default().show(ctx, |ui| {
-ui.horizontal(|ui| {
-if ui.button(if st.paused { "▶ Resume & Reload (F5)" } else { "⏸ Pause & Reload (F5)" }).clicked() {
-cfg = load_cfg("config.toml");
-*self.cfg.lock().unwrap() = cfg.clone();
-let mut s = self.st.lock().unwrap();
-s.paused = !s.paused;
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let mut cfg = self.cfg.lock().unwrap().clone();
+        let mut chg = false;
+        let st = self.st.lock().unwrap().clone();
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(if st.paused { "▶ Resume & Reload (F5)" } else { "⏸ Pause & Reload (F5)" }).clicked() {
+                    cfg = load_cfg("config.toml");
+                    *self.cfg.lock().unwrap() = cfg.clone();
+                    let mut s = self.st.lock().unwrap();
+                    s.paused = !s.paused;
+                }
+                if ui.button("↻ Reload config.toml").clicked() {
+                    cfg = load_cfg("config.toml");
+                    *self.cfg.lock().unwrap() = cfg.clone();
+                }
+                ui.label(if st.paused { "PAUSED" } else { "ACTIVE" });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Mode (F9):");
+                let cur = st.mode.unwrap_or(ControlMode::AutoFollow);
+                for m in [ControlMode::AutoFollow, ControlMode::ManualP1, ControlMode::ManualP2] {
+                    if ui.selectable_label(cur == m, m.label()).clicked() {
+                        self.st.lock().unwrap().mode = Some(m);
+                    }
+                }
+            });
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("g").num_columns(2).spacing(egui::vec2(10.0, 5.0)).show(ui, |ui| {
+                    ui.label("Window:");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("wc").selected_text(&cfg.target_window_title).width(210.0).show_ui(ui, |ui| {
+                            for t in &self.wins {
+                                chg |= ui.selectable_value(&mut cfg.target_window_title, t.clone(), t).changed();
+                            }
+                        });
+                        if ui.button("↻").clicked() {
+                            self.wins = list_wins();
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Auto-Focus:"); chg |= ui.checkbox(&mut cfg.auto_focus, "Background focus messages").changed(); ui.end_row();
+                    ui.label("Leader Name:"); chg |= ui.text_edit_singleline(&mut cfg.leader_name).changed(); ui.end_row();
+                    ui.label("Mirror P2:"); chg |= ui.checkbox(&mut cfg.mirror_p2, "Mirror P1 stick & A to P2").changed(); ui.end_row();
+                    ui.label("Stop Dist (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.follow_distance_meters, 0.5..=60.0)).changed(); ui.end_row();
+                    ui.label("Full Speed (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.full_speed_meters, 1.0..=100.0)).changed(); ui.end_row();
+                    ui.label("Catch-Up Roll (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.catchup_roll_meters, 5.0..=100.0)).changed(); ui.end_row();
+                    ui.label("Sideways Yield (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.yield_distance_meters, 0.0..=15.0)).changed(); ui.end_row();
+                    ui.label("Pixels/Meter:"); chg |= ui.add(egui::Slider::new(&mut cfg.pixels_per_meter, 1.0..=20.0)).changed(); ui.end_row();
+                    ui.label("Scan Box (px):"); chg |= ui.add(egui::Slider::new(&mut cfg.crop_size, 180..=900)).changed(); ui.end_row();
+                    ui.label("Font Size (px):"); chg |= ui.add(egui::Slider::new(&mut cfg.font_size_px, 10..=26)).changed(); ui.end_row();
+                    ui.label("Confidence:"); chg |= ui.add(egui::Slider::new(&mut cfg.similarity_threshold, 0.25..=0.80)).changed(); ui.end_row();
+                    ui.label("Y Offset (px):"); chg |= ui.add(egui::Slider::new(&mut cfg.name_y_offset_px, 0.0..=40.0)).changed(); ui.end_row();
+                    ui.label("Portal Delay (ms):"); chg |= ui.add(egui::Slider::new(&mut cfg.portal_interact_delay_ms, 100..=3000)).changed(); ui.end_row();
+                    ui.label("Client.txt:"); chg |= ui.text_edit_singleline(&mut cfg.client_txt_path).changed(); ui.end_row();
+                });
+            });
+            if chg {
+                *self.cfg.lock().unwrap() = cfg.clone();
+                if let Ok(s) = toml::to_string_pretty(&cfg) {
+                    let _ = fs::write("config.toml", s);
+                }
+            }
+            ui.separator();
+            ui.label(format!("P1={} P2={} | {}", st.pad1_ok, st.pad2_ok, st.window_info));
+            ui.label(format!("Score: {:.2} | {} | Stick: {:?} | {}", st.score, st.action, st.stick, st.event));
+        });
+    }
 }
-if ui.button("↻ Reload config.toml").clicked() {
-cfg = load_cfg("config.toml");
-*self.cfg.lock().unwrap() = cfg.clone();
-}
-ui.label(if st.paused { "PAUSED" } else { "ACTIVE" });
-});
-ui.horizontal(|ui| {
-ui.label("Mode (F9):");
-let cur = st.mode.unwrap_or(ControlMode::AutoFollow);
-for m in [ControlMode::AutoFollow, ControlMode::ManualP1, ControlMode::ManualP2] {
-if ui.selectable_label(cur == m, m.label()).clicked() { self.st.lock().unwrap().mode = Some(m); }
-}
-});
-egui::ScrollArea::vertical().show(ui, |ui| {
-egui::Grid::new("g").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-ui.label("Window:");
-ui.horizontal(|ui| {
-egui::ComboBox::from_id_salt("wc").selected_text(&cfg.target_window_title).width(210.0).show_ui(ui, |ui| {
-for t in &self.wins { chg |= ui.selectable_value(&mut cfg.target_window_title, t.clone(), t).changed(); }
-});
-if ui.button("↻").clicked() { self.wins = list_wins(); }
-});
-ui.end_row();
-ui.label("Auto-Focus:"); chg |= ui.checkbox(&mut cfg.auto_focus, "Background focus messages").changed(); ui.end_row();
-ui.label("Leader Name:"); chg |= ui.text_edit_singleline(&mut cfg.leader_name).changed(); ui.end_row();
-ui.label("Mirror P2:"); chg |= ui.checkbox(&mut cfg.mirror_p2, "Mirror P1 stick & A to P2").changed(); ui.end_row();
-ui.label("Stop Dist (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.follow_distance_meters, 0.5..=60.0)).changed(); ui.end_row();
-ui.label("Full Speed (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.full_speed_meters, 1.0..=100.0)).changed(); ui.end_row();
-ui.label("Catch-Up Roll (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.catchup_roll_meters, 5.0..=100.0)).changed(); ui.end_row();
-ui.label("Sideways Yield (m):"); chg |= ui.add(egui::Slider::new(&mut cfg.yield_distance_meters, 0.0..=15.0)).changed(); ui.end_row();
-ui.label("Pixels/Meter:"); chg |= ui.add(egui::Slider::new(&mut cfg.pixels_per_meter, 1.0..=20.0)).changed(); ui.end_row();
-ui.label("Scan Box (px):"); chg |= ui.add(egui::Slider::new(&mut cfg.crop_size, 180..=900)).changed(); ui.end_row();
-ui.label("Font Size (px):"); chg |= ui.add(egui::Slider::new(&mut cfg.font_size_px, 10..=26)).changed(); ui.end_row();
-ui.label("Confidence:"); chg |= ui.add(egui::Slider::new(&mut cfg.similarity_threshold, 0.25..=0.80)).changed(); ui.end_row();
-ui.label("Y Offset (px):"); chg |= ui.add(egui::Slider::new(&mut cfg.name_y_offset_px, 0.0..=40.0)).changed(); ui.end_row();
-ui.label("Portal Delay (ms):"); chg |= ui.add(egui::Slider::new(&mut cfg.portal_interact_delay_ms, 100..=3000)).changed(); ui.end_row();
-ui.label("Client.txt:"); chg |= ui.text_edit_singleline(&mut cfg.client_txt_path).changed(); ui.end_row();
-});
-});
-if chg {
-*self.cfg.lock().unwrap() = cfg.clone();
-if let Ok(s) = toml::to_string_pretty(&cfg) { let _ = fs::write("config.toml", s); }
-}
-ui.separator();
-ui.label(format!("P1={} P2={} | {}", st.pad1_ok, st.pad2_ok, st.window_info));
-ui.label(format!("Score: {:.2} | {} | Stick: {:?} | {}", st.score, st.action, st.stick, st.event));
-});
-}
-}
+
 fn main() -> eframe::Result<()> {
-let opts = eframe::NativeOptions {
-viewport: egui::ViewportBuilder::default().with_inner_size([490.0, 560.0]),
-..Default::default()
-};
-eframe::run_native("PoE2 Follower", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size(egui::vec2(480.0, 560.0)),
+        ..Default::default()
+    };
+    eframe::run_native("PoE2 Follower", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
